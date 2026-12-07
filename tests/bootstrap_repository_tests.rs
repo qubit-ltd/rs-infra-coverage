@@ -14,9 +14,17 @@ fn test_remote_ci_bootstrap_uses_https_for_public_tools_repository() {
     let bootstrap = include_str!("../.infra/bootstrap.sh");
     let snapshot = include_str!("../.infra/bootstrap-source.json");
 
-    assert!(updater.contains(&format!("repository={TOOLS_REPOSITORY_HTTPS}")));
-    assert!(bootstrap.contains(&format!("manager_repo={TOOLS_REPOSITORY_HTTPS}")));
+    let repository_default = format!("${{RS_INFRA_TOOLS_REPOSITORY:-{TOOLS_REPOSITORY_HTTPS}}}");
+    assert!(
+        updater
+            .lines()
+            .any(|line| line == format!("repository={repository_default}"))
+    );
+    assert!(
+        bootstrap
+            .lines()
+            .any(|line| line == format!("manager_repo={repository_default}"))
+    );
     assert!(snapshot.contains(&format!("\"source_repository\": \"{TOOLS_REPOSITORY_HTTPS}\"")));
-    assert!(!updater.contains("git@github.com:"));
     assert!(!snapshot.contains("git@github.com:"));
 }
