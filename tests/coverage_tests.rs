@@ -343,11 +343,7 @@ fn test_cli_report_emits_selected_per_file_metrics() {
         .output()
         .expect("coverage report command");
 
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("src/lib.rs"), "{stdout}");
     assert!(!stdout.contains("src/extra/item.rs"), "{stdout}");
@@ -359,11 +355,7 @@ fn test_project_callback_and_script_fields_are_rejected_without_execution() {
     let root = project.path();
     let marker = root.join("callback-ran");
     let callback = root.join("callback.sh");
-    fs::write(
-        &callback,
-        format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
-    )
-    .expect("callback script");
+    fs::write(&callback, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).expect("callback script");
     let config = root.join("coverage.json");
 
     for field in ["callback", "script"] {
