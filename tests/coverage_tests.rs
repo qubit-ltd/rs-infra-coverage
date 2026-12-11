@@ -320,6 +320,72 @@ fn test_cli_reports_policy_failures_with_nonzero_exit() {
     assert!(stderr.contains("lines <= 90.00"), "{stderr}");
 }
 
+#[test]
+fn test_cli_report_emits_selected_per_file_metrics() {
+    let project = project();
+    let root = project.path();
+    evaluate(
+        root,
+        json!({"threshold_exempt_files":{"demo":["src/extra/item.rs"]}}),
+        vec![
+            record("src/lib.rs", 100, 100, 100),
+            record("src/extra/item.rs", 0, 0, 0),
+        ],
+    )
+    .expect("write policy and report");
+
+    let config = root.join("coverage.json");
+    let output = Command::new(env!("CARGO_BIN_EXE_rs-infra-coverage"))
+        .args(["--project", root.to_str().expect("project path")])
+        .args(["--config", config.to_str().expect("config path")])
+        .args(["report", "--input"])
+        .arg(root.join("report.json"))
+        .output()
+        .expect("coverage report command");
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("src/lib.rs"), "{stdout}");
+    assert!(!stdout.contains("src/extra/item.rs"), "{stdout}");
+}
+
+#[test]
+fn test_project_callback_and_script_fields_are_rejected_without_execution() {
+    let project = project();
+    let root = project.path();
+    let marker = root.join("callback-ran");
+    let callback = root.join("callback.sh");
+    fs::write(
+        &callback,
+        format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+    )
+    .expect("callback script");
+    let config = root.join("coverage.json");
+
+    for field in ["callback", "script"] {
+        fs::write(&config, json!({field:callback.to_string_lossy()}).to_string())
+            .expect("write unsupported callback configuration");
+        let output = Command::new(env!("CARGO_BIN_EXE_rs-infra-coverage"))
+            .args(["--project", root.to_str().expect("project path")])
+            .args(["--config", config.to_str().expect("config path")])
+            .args(["collect"])
+            .output()
+            .expect("coverage collection command");
+
+        assert!(!output.status.success(), "field {field} must be rejected");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("unknown field"),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!marker.exists(), "project callback/script must not execute");
+    }
+}
+
 #[cfg(unix)]
 mod toolchain_tests {
     use std::fs;
