@@ -40,6 +40,10 @@ rs-infra-coverage --project . clippy --coverage-cfg
 `thresholds`。默认配置路径是 `.infra/coverage/coverage.json`。如果该文件
 不存在，则使用默认覆盖率设置。使用 `--config` 可以指定其他路径。
 
+覆盖率采集使用项目配置的构建工具链。安装该工具链的
+`llvm-tools-preview` 组件后即可自动找到配套的 LLVM 工具。环境中的
+`LLVM_COV` 和 `LLVM_PROFDATA` 路径仅在其 LLVM 发行版本与编译器一致时生效。
+
 将 `continuous_mode` 设为 `true` 可收集被终止或崩溃的子进程的覆盖率。
 该选项默认为 `false`，启用时需要 cargo-llvm-cov 0.9.4 或更新版本，
 以及支持 LLVM 持续采样的 Rust 工具链。Apple 目标还需配置

@@ -407,7 +407,9 @@ mod toolchain_tests {
                     "'{{\"workspace_members\":[\"fake-id\"],\"workspace_default_members\":[\"fake-id\"],",
                     "\"packages\":[{{\"name\":\"demo\",\"id\":\"fake-id\",\"manifest_path\":\"{}\"}}]}}'\n",
                     "  exit 0\nfi\n\n",
-                    "if [ \"$1\" = llvm-cov ]; then\n  printf '%s' ",
+                    "if [ \"$1\" = llvm-cov ]; then\n",
+                    "  printf 'llvm-tools|%s|%s\\n' \"${{LLVM_COV-}}\" \"${{LLVM_PROFDATA-}}\" >> \"$CARGO_LOG\"\n",
+                    "  printf '%s' ",
                     "'{{\"data\":[{{\"files\":[{{\"filename\":\"src/lib.rs\",\"summary\":",
                     "{{\"lines\":{{\"covered\":95,\"count\":100}},\"functions\":",
                     "{{\"covered\":95,\"count\":100}},\"regions\":",
@@ -425,7 +427,7 @@ mod toolchain_tests {
         (directory, log)
     }
 
-    fn run_with_fake_cargo(project: &Path, log: &Path, command: &[&str]) -> std::process::Output {
+    fn fake_cargo_command(project: &Path, log: &Path, command: &[&str]) -> Command {
         let path = std::env::var_os("PATH").expect("PATH");
         let fake_bin = log.parent().expect("fake cargo directory");
         let mut process = Command::new(env!("CARGO_BIN_EXE_rs-infra-coverage"));
@@ -437,8 +439,16 @@ mod toolchain_tests {
                 std::env::join_paths(std::iter::once(fake_bin.to_path_buf()).chain(std::env::split_paths(&path)))
                     .expect("joined PATH"),
             )
-            .env("CARGO_LOG", log);
-        process.output().expect("run coverage command")
+            .env("CARGO_LOG", log)
+            .env_remove("LLVM_COV")
+            .env_remove("LLVM_PROFDATA");
+        process
+    }
+
+    fn run_with_fake_cargo(project: &Path, log: &Path, command: &[&str]) -> std::process::Output {
+        fake_cargo_command(project, log, command)
+            .output()
+            .expect("run coverage command")
     }
 
     fn log(project: &Path, log: &Path, command: &[&str]) -> String {
@@ -483,6 +493,57 @@ mod toolchain_tests {
         assert!(
             clippy_log.contains("clippy --all-targets --all-features -- -D warnings|clippy-nightly"),
             "{clippy_log}"
+        );
+    }
+
+    #[test]
+    fn test_collect_discards_stale_llvm_tools_but_retains_the_matching_version() {
+        let project = project();
+        fs::create_dir_all(project.path().join(".infra/tools")).expect("tools config directory");
+        fs::write(
+            project.path().join(".infra/tools/defaults.toml"),
+            "build_toolchain = \"1.100.1\"\n",
+        )
+        .expect("shared defaults");
+        let (fake_bin, log_path) = setup_fake_cargo(project.path());
+        let rustc = fake_bin.path().join("rustc");
+        let cov = fake_bin.path().join("llvm-cov");
+        let profdata = fake_bin.path().join("llvm-profdata");
+        for (script, content) in [
+            (
+                &rustc,
+                "#!/bin/sh\n[ \"$RUSTUP_TOOLCHAIN\" = 1.100.1 ] || exit 1\nprintf 'LLVM version: 23.1.5\\n'\n",
+            ),
+            (
+                &cov,
+                "#!/bin/sh\nprintf '  LLVM version 21.1.8-rust-1.94.0-stable\\n'\n",
+            ),
+            (
+                &profdata,
+                "#!/bin/sh\nprintf '  LLVM version 23.1.5-rust-1.100.1-stable\\n'\n",
+            ),
+        ] {
+            fs::write(script, content).expect("version probe fixture");
+            fs::set_permissions(script, fs::Permissions::from_mode(0o755)).expect("executable version probe");
+        }
+
+        let output = fake_cargo_command(project.path(), &log_path, &["collect"])
+            .env("RUSTC", rustc)
+            .env("LLVM_COV", cov)
+            .env("LLVM_PROFDATA", &profdata)
+            .output()
+            .expect("run coverage collection");
+
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let log = fs::read_to_string(log_path).expect("cargo log");
+        assert!(
+            log.lines()
+                .any(|line| line == format!("llvm-tools||{}", profdata.display())),
+            "{log}"
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("ignoring LLVM_COV"),
+            "{output:?}"
         );
     }
 

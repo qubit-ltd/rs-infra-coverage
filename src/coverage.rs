@@ -155,7 +155,8 @@ pub fn collect_with_threshold_policy(
     }
     let mut command = Command::new("cargo");
     command.args(collection_args(&config, project)?);
-    command.env("RUSTUP_TOOLCHAIN", build_toolchain);
+    command.env("RUSTUP_TOOLCHAIN", &build_toolchain);
+    discard_incompatible_llvm_overrides(&mut command, project, &build_toolchain);
     let status = command
         .arg(output)
         .current_dir(project)
@@ -165,6 +166,68 @@ pub fn collect_with_threshold_policy(
         bail!("cargo llvm-cov failed");
     }
     check_with_threshold_policy(project, config_path, output, enforce_thresholds)
+}
+
+/// Removes inherited LLVM tool paths that cannot read the selected compiler's
+/// profile data. Cargo-llvm-cov then locates the matching toolchain components.
+/// # Parameters
+/// * `command` - The child process that collects coverage.
+/// * `project` - The project directory used to resolve the executables.
+/// * `toolchain` - The Rust toolchain selected for coverage collection.
+fn discard_incompatible_llvm_overrides(command: &mut Command, project: &Path, toolchain: &str) {
+    let mut overrides = ["LLVM_COV", "LLVM_PROFDATA"]
+        .into_iter()
+        .filter_map(|name| env::var_os(name).map(|path| (name, path)))
+        .peekable();
+    if overrides.peek().is_none() {
+        return;
+    }
+
+    let rustc = env::var_os("RUSTC")
+        .or_else(|| env::var_os("CARGO_BUILD_RUSTC"))
+        .unwrap_or_else(|| "rustc".into());
+    let expected = reported_llvm_version(
+        Command::new(rustc)
+            .arg("-vV")
+            .env("RUSTUP_TOOLCHAIN", toolchain)
+            .current_dir(project),
+    );
+    for (name, path) in overrides {
+        let actual = reported_llvm_version(
+            Command::new(path)
+                .arg("--version")
+                .env("RUSTUP_TOOLCHAIN", toolchain)
+                .current_dir(project),
+        );
+        if expected.is_none() || actual != expected {
+            command.env_remove(name);
+            eprintln!(
+                "warning: ignoring {name} override (LLVM {}, expected {})",
+                actual.as_deref().unwrap_or("unknown"),
+                expected.as_deref().unwrap_or("unknown"),
+            );
+        }
+    }
+}
+
+/// Reads the numeric LLVM release from a compiler or LLVM tool version probe.
+/// # Parameters
+/// * `command` - A configured version probe.
+/// # Returns
+/// The LLVM release when the command succeeds and reports one.
+fn reported_llvm_version(command: &mut Command) -> Option<String> {
+    let output = command.output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&output.stdout).lines().find_map(|line| {
+        let version = line.trim_start().strip_prefix("LLVM version")?;
+        let version = version.trim_start_matches(':').trim_start();
+        let version = version
+            .split(|character: char| !character.is_ascii_digit() && character != '.')
+            .next()?;
+        (!version.is_empty()).then(|| version.to_owned())
+    })
 }
 
 /// Runs Clippy with the configured optional coverage cfg flag.
@@ -763,7 +826,11 @@ fn threshold_failures(thresholds: &Thresholds, files: &[CoverageRecord]) -> Vec<
             .fold((0_u64, 0_u64), |(covered, count), metric| {
                 (covered + metric.covered, count + metric.count)
             });
-        let percent = (count > 0).then(|| covered as f64 / count as f64 * 100.0);
+        let percent = if count > 0 {
+            Some(covered as f64 / count as f64 * 100.0)
+        } else {
+            None
+        };
         if let Some(threshold) = threshold {
             if missing_counts {
                 failures.push(format!("{name} counts unavailable"));

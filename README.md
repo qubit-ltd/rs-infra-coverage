@@ -41,6 +41,11 @@ rs-infra-coverage --project . clippy --coverage-cfg
 `.infra/coverage/coverage.json`. If it is absent, the default coverage settings
 are used. Use `--config` to select another path.
 
+`collect` uses the configured build toolchain and its matching LLVM tools.
+Install the toolchain's `llvm-tools-preview` component to enable automatic
+discovery. Inherited `LLVM_COV` and `LLVM_PROFDATA` paths are used only when
+they report the same LLVM release as the selected compiler.
+
 Set `continuous_mode` to `true` to collect coverage from subprocesses that are
 killed or crash. It defaults to `false` and requires cargo-llvm-cov 0.9.4 or
 newer and a Rust toolchain that supports LLVM continuous profiling. Apple
