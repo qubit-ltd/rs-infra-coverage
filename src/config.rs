@@ -41,6 +41,13 @@ pub struct Config {
     /// Names must be unique, non-empty, and identify real workspace packages.
     #[serde(default)]
     pub exclude_packages: Vec<String>,
+    /// Enables continuous counter collection for killed or crashed
+    /// subprocesses.
+    ///
+    /// Defaults to false. Enabling it requires cargo-llvm-cov 0.9.4 or newer
+    /// and a toolchain that supports LLVM continuous profiling.
+    #[serde(default)]
+    pub continuous_mode: bool,
     /// Maps package names to relative source directory paths included in
     /// threshold selection.
     ///

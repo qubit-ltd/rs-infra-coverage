@@ -40,6 +40,11 @@ rs-infra-coverage --project . clippy --coverage-cfg
 `thresholds`。默认配置路径是 `.infra/coverage/coverage.json`。如果该文件
 不存在，则使用默认覆盖率设置。使用 `--config` 可以指定其他路径。
 
+将 `continuous_mode` 设为 `true` 可收集被终止或崩溃的子进程的覆盖率。
+该选项默认为 `false`，启用时需要 cargo-llvm-cov 0.9.4 或更新版本，
+以及支持 LLVM 持续采样的 Rust 工具链。Apple 目标还需配置
+[用于对齐覆盖率计数器的链接器参数](https://github.com/taiki-e/cargo-llvm-cov/pull/549)。
+
 当使用 `--coverage-cfg`、设置 `RUN_COVERAGE_CFG_CLIPPY=1`、配置
 `coverage_cfg_clippy: true` 或 `clippy.coverage_cfg: true` 时，Clippy 命令会
 设置 `RUSTFLAGS=--cfg coverage`。

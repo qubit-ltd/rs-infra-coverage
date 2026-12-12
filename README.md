@@ -41,6 +41,11 @@ rs-infra-coverage --project . clippy --coverage-cfg
 `.infra/coverage/coverage.json`. If it is absent, the default coverage settings
 are used. Use `--config` to select another path.
 
+Set `continuous_mode` to `true` to collect coverage from subprocesses that are
+killed or crash. It defaults to `false` and requires cargo-llvm-cov 0.9.4 or
+newer and a Rust toolchain that supports LLVM continuous profiling. Apple
+targets also need [linker flags for counter alignment](https://github.com/taiki-e/cargo-llvm-cov/pull/549).
+
 The Clippy command enables `RUSTFLAGS=--cfg coverage` when `--coverage-cfg`,
 `RUN_COVERAGE_CFG_CLIPPY=1`, `coverage_cfg_clippy: true`, or
 `clippy.coverage_cfg: true` is configured.

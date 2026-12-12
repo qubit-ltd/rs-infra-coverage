@@ -282,6 +282,9 @@ fn collection_args(config: &Config, project: &Path) -> Result<Vec<String>> {
     let plan = CoveragePlan::load(project, config)?;
     let mut args = vec!["llvm-cov".into()];
     args.extend(plan.cargo_args);
+    if config.continuous_mode {
+        args.push("--continuous-mode".into());
+    }
     args.extend(["--all-features".into(), "--json".into(), "--output-path".into()]);
     Ok(args)
 }
@@ -1204,6 +1207,32 @@ mod tests {
                 "llvm-cov",
                 "--package",
                 "demo",
+                "--all-features",
+                "--json",
+                "--output-path"
+            ]
+        );
+    }
+
+    #[test]
+    fn test_collection_arguments_enable_continuous_mode_from_config() {
+        let directory = tempfile::tempdir().expect("collection fixture");
+        let project = directory.path();
+        fs::write(project.join("Cargo.toml"), "[package]\nname = \"demo\"\n").expect("package manifest");
+        fs::create_dir(project.join("src")).expect("source root");
+        fs::write(project.join("src/lib.rs"), "").expect("library target");
+        let input = project.join("coverage.json");
+        fs::write(&input, r#"{"scope":"package","continuous_mode":true}"#).expect("coverage configuration");
+
+        let config = load_config(&input).expect("load continuous mode setting");
+
+        assert_eq!(
+            collection_args(&config, project).expect("continuous coverage arguments"),
+            vec![
+                "llvm-cov",
+                "--package",
+                "demo",
+                "--continuous-mode",
                 "--all-features",
                 "--json",
                 "--output-path"
