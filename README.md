@@ -57,6 +57,14 @@ The Clippy command enables `RUSTFLAGS=--cfg coverage` when `--coverage-cfg`,
 
 ## Coverage policy
 
+The checker resolves Rust modules from the selected Cargo targets. Modules that
+require `cfg(test)`, including external module trees and literal `#[path]`
+overrides, are excluded. Modules that can also be compiled in a production
+target still count. Tests still run and their execution of production code
+counts. For mixed source files with instrumented test code, use a detailed LLVM
+JSON export. The checker counts distinct production source lines from LLVM
+segments and removes test functions and their regions from the totals.
+
 The default gates require **lines >90%, functions >=95%, and regions >85%**.
 Equality fails for lines and regions, including custom thresholds. Branch
 coverage is optional and uses an inclusive minimum. Checks aggregate covered

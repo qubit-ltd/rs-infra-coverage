@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::env;
 use std::fmt::Write;
 use std::fs;
+use std::ops::Range;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
@@ -21,7 +22,6 @@ use anyhow::Context;
 use anyhow::Result;
 use anyhow::bail;
 use anyhow::ensure;
-use rustc_demangle::try_demangle;
 use serde_json::Value;
 use serde_json::from_str;
 
@@ -34,12 +34,15 @@ use crate::file_coverage::FileCoverage;
 mod coverage_record;
 #[path = "metric_counts.rs"]
 mod metric_counts;
+#[path = "source_metrics.rs"]
+mod source_metrics;
 #[path = "test_modules.rs"]
 mod source_ranges;
 
 use coverage_record::CoverageRecord;
 use metric_counts::MetricCounts;
-use source_ranges::test_module_ranges;
+use source_metrics::SourceMetrics;
+use source_ranges::TestModules;
 
 /// Loads and validates a coverage configuration file.
 ///
@@ -397,7 +400,8 @@ fn check_with_threshold_policy(
     enforce_thresholds: bool,
 ) -> Result<()> {
     let config = load_config(config_path)?;
-    let selected = select_files(project, &config, read_files(input)?)?;
+    let plan = CoveragePlan::load(project, &config)?;
+    let selected = select_files(&plan, read_files(input, &plan)?)?;
     if selected.is_empty() {
         bail!("coverage report contains no files selected by the configured source roots");
     }
@@ -433,7 +437,8 @@ fn check_with_threshold_policy(
 /// * `input` - The LLVM coverage JSON report to read.
 pub fn report(project: &Path, config_path: &Path, input: &Path) -> Result<()> {
     let config = load_config(config_path)?;
-    let selected = select_files(project, &config, read_files(input)?)?;
+    let plan = CoveragePlan::load(project, &config)?;
+    let selected = select_files(&plan, read_files(input, &plan)?)?;
     if selected.is_empty() {
         bail!("coverage report contains no files selected by the configured source roots");
     }
@@ -563,13 +568,15 @@ fn metric_counts(value: Option<&Value>) -> Option<MetricCounts> {
 /// # Parameters
 ///
 /// * `path` - The LLVM coverage JSON report to read.
-fn read_files(path: &Path) -> Result<Vec<CoverageRecord>> {
+/// * `plan` - Cargo target and source path information.
+fn read_files(path: &Path, plan: &CoveragePlan) -> Result<Vec<CoverageRecord>> {
     let value: Value = from_str(&fs::read_to_string(path)?)?;
     let records = value
         .get("data")
         .and_then(Value::as_array)
         .context("coverage JSON must contain a data array")?;
-    let functions_by_file = source_function_counts(records);
+    let test_sources = TestModules::load(&plan.target_sources);
+    let source_metrics = source_metrics(records, plan, &test_sources);
     let mut files = Vec::new();
     for record in records {
         for file in record.get("files").and_then(Value::as_array).into_iter().flatten() {
@@ -578,118 +585,252 @@ fn read_files(path: &Path) -> Result<Vec<CoverageRecord>> {
                 .and_then(Value::as_str)
                 .context("coverage file has no filename")?
                 .to_owned();
+            let source_path = plan.report_path(&filename);
+            if !plan.roots.iter().any(|root| source_path.starts_with(root)) || test_sources.is_test_file(&source_path) {
+                continue;
+            }
             let summary = file.get("summary");
-            let lines = summary.and_then(|summary| summary.get("lines"));
-            let summary_functions = summary.and_then(|summary| summary.get("functions"));
-            let functions = match &functions_by_file {
-                Some(functions) => functions.get(&filename).copied(),
-                None => metric_counts(summary_functions),
+            let line_summary = summary.and_then(|summary| summary.get("lines"));
+            let function_summary = summary.and_then(|summary| summary.get("functions"));
+            let region_summary = summary.and_then(|summary| summary.get("regions"));
+            let branch_summary = summary.and_then(|summary| summary.get("branches"));
+            let measured = source_metrics.as_ref().and_then(|metrics| metrics.get(&source_path));
+            let spans = test_sources.ranges(&source_path);
+            let functions = match &source_metrics {
+                Some(_) => measured.map(|metrics| metrics.functions),
+                None => metric_counts(function_summary),
             };
-            let regions = summary.and_then(|summary| summary.get("regions"));
-            let branches = summary.and_then(|summary| summary.get("branches"));
-            let functions_percent = functions
-                .filter(|counts| counts.count > 0)
-                .map(|counts| counts.covered as f64 / counts.count as f64 * 100.0)
-                .or_else(|| {
-                    functions_by_file
-                        .is_none()
-                        .then(|| percent(summary_functions))
-                        .flatten()
-                });
+            let mut lines = metric_counts(line_summary);
+            let mut regions = metric_counts(region_summary);
+            let mut branches = metric_counts(branch_summary);
+            if !spans.is_empty() && source_metrics.is_none() {
+                bail!("coverage report for '{filename}' needs LLVM function details to exclude test-only source");
+            }
+            let filtered = measured.is_some_and(|metrics| metrics.excluded);
+            if let Some(metrics) = measured.filter(|metrics| metrics.excluded) {
+                let segments = file["segments"].as_array().with_context(|| {
+                    format!("coverage report for '{filename}' needs LLVM segments to exclude test-only source")
+                })?;
+                let line_count = fs::read_to_string(&source_path)
+                    .with_context(|| format!("cannot read covered source '{filename}'"))?
+                    .lines()
+                    .count() as u64;
+                lines = Some(production_lines(segments, spans, line_count));
+                regions = Some(metrics.regions);
+                if metrics.excluded_branches.count > 0 {
+                    let original = branches.context("LLVM branch counts are missing from the file summary")?;
+                    branches = Some(subtract_test_branches(original, metrics, &filename)?);
+                }
+            }
             files.push(CoverageRecord {
                 coverage: FileCoverage {
                     filename,
-                    lines_percent: percent(lines),
-                    functions_percent,
-                    regions_percent: percent(regions),
-                    branches_percent: percent(branches),
+                    lines_percent: if filtered {
+                        counts_percent(lines)
+                    } else {
+                        percent(line_summary)
+                    },
+                    functions_percent: if source_metrics.is_some() {
+                        counts_percent(functions)
+                    } else {
+                        percent(function_summary)
+                    },
+                    regions_percent: if filtered {
+                        counts_percent(regions)
+                    } else {
+                        percent(region_summary)
+                    },
+                    branches_percent: if filtered {
+                        counts_percent(branches)
+                    } else {
+                        percent(branch_summary)
+                    },
                 },
-                lines: metric_counts(lines),
+                lines,
                 functions,
-                regions: metric_counts(regions),
-                branches: metric_counts(branches),
+                regions,
+                branches,
             });
         }
     }
     Ok(files)
 }
 
-/// Returns source-level function counts after ignoring test-only modules.
-///
-/// LLVM can report the same Rust function multiple times when Cargo builds
-/// separate crate instances for unit and integration-test targets. Grouping
-/// those instances by source location avoids counting one source function
-/// more than once. Functions in modules named `tests` or ending in `_tests`
-/// are excluded, matching the repository coverage configuration's exclusion
-/// of test code.
-///
+/// Counts production functions and regions from LLVM function records.
+/// Functions are merged by source extent. Within an instantiation group, the
+/// largest covered and total region counts are used, as in LLVM's summaries.
 /// # Parameters
-///
-/// * `records` - LLVM coverage records whose function instances are grouped.
-///
-/// # Returns
-///
-/// Per-file function counts, or `None` when the report omits function records.
-fn source_function_counts(records: &[Value]) -> Option<BTreeMap<String, MetricCounts>> {
-    let has_function_records = records.iter().any(|record| record.get("functions").is_some());
-    if !has_function_records {
+/// - `records`: LLVM data blocks containing function records.
+/// - `plan`: Coverage plan used to resolve report paths.
+/// - `test_sources`: Module files and declarations compiled only for tests.
+fn source_metrics(
+    records: &[Value],
+    plan: &CoveragePlan,
+    test_sources: &TestModules,
+) -> Option<HashMap<PathBuf, SourceMetrics>> {
+    if !records.iter().any(|record| record.get("functions").is_some()) {
         return None;
     }
-
-    let mut locations = BTreeMap::<(String, (u64, u64, u64, u64)), bool>::new();
-    let mut test_ranges = HashMap::<String, Vec<(usize, usize)>>::new();
+    let mut paths = HashMap::new();
+    let mut files = HashMap::<PathBuf, SourceMetrics>::new();
+    let mut locations = BTreeMap::new();
+    let mut instantiations = BTreeMap::<_, MetricCounts>::new();
+    let mut branch_groups = BTreeMap::<_, MetricCounts>::new();
     for function in records
         .iter()
         .flat_map(|record| record.get("functions").and_then(Value::as_array).into_iter().flatten())
     {
-        let Some(name) = function.get("name").and_then(Value::as_str) else {
+        let Some(regions) = function["regions"].as_array() else {
             continue;
         };
-        let Some(filename) = function
-            .get("filenames")
-            .and_then(Value::as_array)
-            .and_then(|filenames| filenames.first())
-            .and_then(Value::as_str)
-        else {
-            continue;
-        };
-        let Some(region) = function
-            .get("regions")
-            .and_then(Value::as_array)
-            .and_then(|regions| regions.first())
-            .and_then(Value::as_array)
-        else {
+        let Some(region) = regions.first().and_then(Value::as_array) else {
             continue;
         };
         let Some(position) = source_position(region) else {
             continue;
         };
-        if is_test_only_function(name) {
-            let ranges = test_ranges
-                .entry(filename.to_owned())
-                .or_insert_with(|| test_module_ranges(Path::new(filename)));
-            let start_line = position.0 as usize;
-            if ranges.iter().any(|(start, end)| (*start..=*end).contains(&start_line)) {
-                continue;
-            }
-            // Test-target monomorphizations of production functions carry a
-            // test module in their symbol path, while their source location
-            // remains outside every cfg(test) module. Keep those hits.
+        let file_index = region.get(5).and_then(Value::as_u64).unwrap_or(0) as usize;
+        let Some(filename) = function["filenames"][file_index].as_str() else {
+            continue;
+        };
+        let path = paths.entry(filename).or_insert_with(|| plan.report_path(filename));
+        if !plan.roots.iter().any(|root| path.starts_with(root)) || test_sources.is_test_file(path) {
+            continue;
         }
-        let covered = function.get("count").and_then(Value::as_u64).unwrap_or(0) > 0;
+        let excluded = test_sources
+            .ranges(path)
+            .iter()
+            .any(|span| span.contains(&(position.0, position.1)));
+        if let Some(branches) = function["branches"].as_array()
+            && !branches.is_empty()
+        {
+            let group = branch_groups
+                .entry((path.clone(), position.0, position.1, excluded))
+                .or_default();
+            let mut counts = MetricCounts::default();
+            for branch in branches {
+                for outcome in [4, 5] {
+                    if let Some(hits) = branch[outcome].as_u64() {
+                        counts.count += 1;
+                        counts.covered += u64::from(hits > 0);
+                    }
+                }
+            }
+            group.count = group.count.max(counts.count);
+            group.covered = group.covered.max(counts.covered);
+        }
+        if excluded {
+            files.entry(path.clone()).or_default().excluded = true;
+            continue;
+        }
+        let covered = function["count"].as_u64().unwrap_or(0) > 0;
         locations
-            .entry((filename.to_owned(), position))
+            .entry((path.clone(), position))
             .and_modify(|already_covered| *already_covered |= covered)
             .or_insert(covered);
+        let group = instantiations
+            .entry((path.clone(), position.0, position.1))
+            .or_default();
+        let mut counts = MetricCounts::default();
+        for region in regions {
+            if region[7].as_u64() == Some(0) {
+                counts.count += 1;
+                counts.covered += u64::from(region[4].as_u64().unwrap_or(0) > 0);
+            }
+        }
+        group.count = group.count.max(counts.count);
+        group.covered = group.covered.max(counts.covered);
     }
-
-    let mut files = BTreeMap::<String, MetricCounts>::new();
-    for ((filename, _), covered) in locations {
-        let counts = files.entry(filename).or_insert(MetricCounts { covered: 0, count: 0 });
+    for ((path, _), covered) in locations {
+        let counts = &mut files.entry(path).or_default().functions;
         counts.count += 1;
         counts.covered += u64::from(covered);
     }
+    for ((path, _, _), group) in instantiations {
+        let counts = &mut files.entry(path).or_default().regions;
+        counts.count += group.count;
+        counts.covered += group.covered;
+    }
+    for ((path, _, _, excluded), group) in branch_groups {
+        let file = files.entry(path).or_default();
+        let counts = if excluded {
+            &mut file.excluded_branches
+        } else {
+            &mut file.branches
+        };
+        counts.count += group.count;
+        counts.covered += group.covered;
+    }
     Some(files)
+}
+
+/// Checks that LLVM provides sufficient branch data before subtracting tests.
+/// # Parameters
+/// - `summary`: Original LLVM file-level branch totals.
+/// - `metrics`: Branch totals reconstructed from production and test functions.
+/// - `filename`: Report path used to identify unsupported input.
+/// # Errors
+/// Returns an error if the branch details do not reproduce the original totals.
+fn subtract_test_branches(summary: MetricCounts, metrics: &SourceMetrics, filename: &str) -> Result<MetricCounts> {
+    ensure!(
+        summary.count == metrics.branches.count + metrics.excluded_branches.count
+            && summary.covered == metrics.branches.covered + metrics.excluded_branches.covered,
+        "coverage report for '{filename}' has insufficient branch details to exclude test-only source"
+    );
+    Ok(metrics.branches)
+}
+
+/// Counts distinct production source lines from LLVM's merged file segments.
+/// # Parameters
+/// - `segments`: LLVM file segment records in source order.
+/// - `test_spans`: Source positions belonging only to test code.
+/// - `line_count`: Number of lines in the source file.
+fn production_lines(segments: &[Value], test_spans: &[Range<(u64, u64)>], line_count: u64) -> MetricCounts {
+    let mut lines = BTreeMap::new();
+    for pair in segments.windows(2) {
+        let segment = &pair[0];
+        let next = &pair[1];
+        if segment[3].as_bool() != Some(true) || segment[5].as_bool() == Some(true) {
+            continue;
+        }
+        let (Some(start), Some(start_column), Some(end), Some(end_column)) = (
+            segment[0].as_u64(),
+            segment[1].as_u64(),
+            next[0].as_u64(),
+            next[1].as_u64(),
+        ) else {
+            continue;
+        };
+        let covered = segment[2].as_u64().unwrap_or(0) > 0;
+        for line in start.max(1)..=end.min(line_count) {
+            let first = if line == start { start_column } else { 1 };
+            let last = if line == end { end_column } else { u64::MAX };
+            if first < last
+                && !test_spans
+                    .iter()
+                    .any(|span| span.contains(&(line, first)) && span.end >= (line, last))
+            {
+                lines.entry(line).and_modify(|hit| *hit |= covered).or_insert(covered);
+            }
+        }
+    }
+    MetricCounts {
+        covered: lines.values().filter(|covered| **covered).count() as u64,
+        count: lines.len() as u64,
+    }
+}
+
+/// Converts available counts to a percentage, including an empty report.
+/// # Parameters
+/// - `counts`: Covered and total items for one metric.
+fn counts_percent(counts: Option<MetricCounts>) -> Option<f64> {
+    counts.map(|counts| {
+        if counts.count == 0 {
+            0.0
+        } else {
+            counts.covered as f64 / counts.count as f64 * 100.0
+        }
+    })
 }
 
 /// Extracts a function's source extent from the first LLVM region.
@@ -708,21 +849,6 @@ fn source_position(region: &[Value]) -> Option<(u64, u64, u64, u64)> {
         region.get(2)?.as_u64()?,
         region.get(3)?.as_u64()?,
     ))
-}
-
-/// Identifies functions whose Rust module path marks them as test code.
-///
-/// # Parameters
-///
-/// * `name` - An LLVM function symbol, mangled or already human-readable.
-fn is_test_only_function(name: &str) -> bool {
-    let Ok(name) = try_demangle(name) else {
-        return false;
-    };
-    name.to_string().split("::").any(|segment| {
-        let segment = segment.split_once('[').map_or(segment, |(path, _)| path);
-        segment == "tests" || segment.ends_with("_tests")
-    })
 }
 
 /// Extracts a percentage value from an LLVM metric object.
@@ -749,11 +875,9 @@ fn percent(value: Option<&Value>) -> Option<f64> {
 ///
 /// # Parameters
 ///
-/// * `project` - Project root used to resolve configured source roots.
-/// * `config` - Coverage policy whose roots are checked.
+/// * `plan` - Validated coverage source roots and exemptions.
 /// * `files` - Coverage records parsed from LLVM output.
-fn select_files(project: &Path, config: &Config, files: Vec<CoverageRecord>) -> Result<Vec<CoverageRecord>> {
-    let plan = CoveragePlan::load(project, config)?;
+fn select_files(plan: &CoveragePlan, files: Vec<CoverageRecord>) -> Result<Vec<CoverageRecord>> {
     let paths: Vec<_> = files
         .iter()
         .map(|file| plan.report_path(&file.coverage.filename))
@@ -1006,6 +1130,7 @@ mod tests {
     use tempfile::tempdir;
 
     use super::Config;
+    use super::CoveragePlan;
     use super::CoverageRecord;
     use super::MetricCounts;
     use super::check;
@@ -1169,7 +1294,8 @@ mod tests {
             r#"{"data":[{"files":[{"filename":"src/lib.rs","summary":{"lines":{"percent":91.0}}}]}]}"#,
         )
         .unwrap();
-        assert_eq!(read_files(&input).unwrap()[0].coverage.lines_percent, Some(91.0));
+        let plan = fixture_plan(directory.path());
+        assert_eq!(read_files(&input, &plan).unwrap()[0].coverage.lines_percent, Some(91.0));
     }
 
     /// Confirms test-only functions are excluded and crate instances are
@@ -1177,7 +1303,8 @@ mod tests {
     #[test]
     fn test_reads_source_function_coverage_without_test_modules_or_duplicate_instances() {
         let directory = tempfile::tempdir().unwrap();
-        let source = directory.path().join("lib.rs");
+        let plan = fixture_plan(directory.path());
+        let source = directory.path().join("src/lib.rs");
         let mut lines = vec!["pub fn production() {}".to_owned()];
         lines.extend((2..19).map(|line| format!("// source line {line}")));
         lines.push("#[cfg(test)]".to_owned());
@@ -1187,8 +1314,8 @@ mod tests {
         fs::write(&source, lines.join("\n")).unwrap();
         let source = source.to_string_lossy();
         let input = directory.path().join("coverage.json");
-        let product = "_RNvMs_NtCsjslA8V0NLzA_13qubit_command14command_runnerNtB4_13CommandRunner14bounded_outputB6_";
-        let test = "_RNvNtNtCs7A5CI68aJzu_13qubit_command7command14data_api_testss_48test_data_accessors_report_unconfigured_defaults";
+        let product = "fixture::production";
+        let test = "fixture::data_api_tests::test_helper";
         fs::write(
             &input,
             json!({
@@ -1198,15 +1325,23 @@ mod tests {
                         "summary": {
                             "lines": {"covered": 9, "count": 10, "percent": 90.0},
                             "functions": {"covered": 95, "count": 100, "percent": 95.0},
-                            "regions": {"covered": 17, "count": 20, "percent": 85.0}
-                        }
+                            "regions": {"covered": 17, "count": 20, "percent": 85.0},
+                            "branches": {"covered": 3, "count": 4, "percent": 75.0}
+                        },
+                        "segments": [
+                            [1, 1, 1, true, true, false], [2, 1, 0, false, false, false],
+                            [10, 1, 0, true, true, false], [11, 1, 0, false, false, false],
+                            [21, 5, 1, true, true, false], [22, 1, 0, false, false, false]
+                        ]
                     }],
                     "functions": [
                         {"name": product, "count": 0, "filenames": [source], "regions": [[1, 1, 2, 1, 0, 0, 0, 0]]},
                         {"name": product, "count": 0, "filenames": [source], "regions": [[1, 1, 2, 1, 0, 0, 0, 0]]},
                         {"name": product, "count": 0, "filenames": [source], "regions": [[10, 1, 11, 1, 0, 0, 0, 0]]},
-                        {"name": "_RNvYNtNtNtNtCs7A5CI68aJzu_13qubit_command9execution9contracts9fact_sink5tests21DefaultDiagnosticSinkNtB6_8FactSink23publish_stop_diagnosticBc_", "count": 1, "filenames": [source], "regions": [[1, 1, 2, 1, 1, 0, 0, 0]]},
-                        {"name": test, "count": 1, "filenames": [source], "regions": [[21, 1, 22, 1, 1, 0, 0, 0]]}
+                        {"name": "fixture::production::<fixture::tests::Adapter>", "count": 1, "filenames": [source], "regions": [[1, 1, 2, 1, 1, 0, 0, 0]],
+                         "branches": [[1, 3, 1, 7, 1, 0, 0, 0, 4]]},
+                        {"name": test, "count": 1, "filenames": [source], "regions": [[21, 5, 22, 1, 1, 0, 0, 0]],
+                         "branches": [[21, 8, 21, 10, 1, 1, 0, 0, 4]]}
                     ]
                 }]
             })
@@ -1214,12 +1349,27 @@ mod tests {
         )
         .unwrap();
 
-        let file = &read_files(&input).unwrap()[0];
+        let file = &read_files(&input, &plan).unwrap()[0];
 
         assert_eq!(file.functions, Some(MetricCounts { covered: 1, count: 2 }));
         assert_eq!(file.coverage.functions_percent, Some(50.0));
-        assert_eq!(file.coverage.lines_percent, Some(90.0));
-        assert_eq!(file.coverage.regions_percent, Some(85.0));
+        assert_eq!(file.lines, Some(MetricCounts { covered: 1, count: 2 }));
+        assert_eq!(file.regions, Some(MetricCounts { covered: 1, count: 2 }));
+        assert_eq!(file.branches, Some(MetricCounts { covered: 1, count: 2 }));
+        assert_eq!(file.coverage.lines_percent, Some(50.0));
+        assert_eq!(file.coverage.regions_percent, Some(50.0));
+    }
+
+    /// Creates the Cargo source root for tests of report parsing.
+    fn fixture_plan(project: &std::path::Path) -> CoveragePlan {
+        fs::create_dir_all(project.join("src")).unwrap();
+        fs::write(project.join("src/lib.rs"), "").unwrap();
+        fs::write(
+            project.join("Cargo.toml"),
+            "[package]\nname = \"coverage-report-fixture\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        CoveragePlan::load(project, &Default::default()).unwrap()
     }
 
     #[test]

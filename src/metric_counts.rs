@@ -7,7 +7,7 @@
 // =============================================================================
 
 /// Stores the covered and total item counts for one coverage metric.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(super) struct MetricCounts {
     /// Number of covered items reported by LLVM.
     pub(super) covered: u64,

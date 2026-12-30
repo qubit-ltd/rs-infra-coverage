@@ -321,6 +321,57 @@ fn test_cli_reports_policy_failures_with_nonzero_exit() {
 }
 
 #[test]
+fn test_report_excludes_external_test_module_tree_and_keeps_feature_enabled_modules() {
+    let project = project();
+    let root = project.path();
+    fs::write(
+        root.join("src/lib.rs"),
+        concat!(
+            "#[cfg(all(test, feature = \"testkit\"))] mod runtime;\n",
+            "#[cfg(test)] #[path = \"shared.rs\"] mod shared_fixture;\n",
+            "#[cfg(any(test, feature = \"testkit\"))] #[path = \"shared.rs\"] mod tests;\n",
+        ),
+    )
+    .expect("module declarations");
+    fs::create_dir_all(root.join("src/runtime")).expect("external module directory");
+    fs::write(root.join("src/runtime.rs"), "mod child;").expect("external test root");
+    fs::write(root.join("src/runtime/child.rs"), "fn helper() {}").expect("test descendant");
+    fs::write(root.join("src/shared.rs"), "pub fn production() {}").expect("shared source");
+    let input = root.join("report.json");
+    fs::write(
+        &input,
+        json!({"data": [{
+            "files": [
+                record("src/runtime.rs", 0, 0, 0),
+                record("src/runtime/child.rs", 0, 0, 0),
+                record("src/shared.rs", 100, 100, 100)
+            ],
+            "functions": [
+                {"name": "demo::runtime::child::helper", "count": 0, "filenames": ["src/runtime/child.rs"],
+                 "regions": [[1, 1, 1, 14, 0, 0, 0, 0]]},
+                {"name": "demo::tests::production", "count": 1, "filenames": ["src/shared.rs"],
+                 "regions": [[1, 1, 1, 23, 1, 0, 0, 0]]}
+            ]
+        }]})
+        .to_string(),
+    )
+    .expect("detailed coverage report");
+    let output = Command::new(env!("CARGO_BIN_EXE_rs-infra-coverage"))
+        .arg("--project")
+        .arg(root)
+        .args(["check", "--input"])
+        .arg(input)
+        .output()
+        .expect("coverage CLI");
+
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let report = String::from_utf8(output.stdout).expect("coverage output");
+    assert!(report.contains("src/shared.rs"), "{report}");
+    assert!(!report.contains("src/runtime"), "{report}");
+    assert!(report.contains("100.00% (1/1)"), "{report}");
+}
+
+#[test]
 fn test_cli_report_emits_selected_per_file_metrics() {
     let project = project();
     let root = project.path();

@@ -29,6 +29,8 @@ pub(crate) struct CoveragePlan {
     pub(crate) cargo_args: Vec<String>,
     /// Existing, canonical source directories; every root must match a report.
     pub(crate) roots: Vec<PathBuf>,
+    /// Cargo target entry files and their test-only status.
+    pub(crate) target_sources: Vec<(PathBuf, bool)>,
     /// Existing, canonical files excluded only from threshold calculations.
     pub(crate) exemptions: Vec<PathBuf>,
     /// Canonical directory used to resolve relative report filenames.
@@ -79,6 +81,7 @@ impl CoveragePlan {
         let scope = config.scope.as_deref().unwrap_or("default-members");
         let mut package_roots = BTreeMap::new();
         let mut selected = BTreeSet::new();
+        let mut target_sources = Vec::new();
         for package in packages {
             if !members.contains(&package["id"]) {
                 continue;
@@ -100,6 +103,16 @@ impl CoveragePlan {
             };
             if included && !config.exclude_packages.iter().any(|excluded| excluded == name) {
                 selected.insert(name.to_owned());
+                for target in package["targets"].as_array().into_iter().flatten() {
+                    if let Some(source) = target["src_path"].as_str() {
+                        let test_only = target["kind"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .any(|kind| matches!(kind.as_str(), Some("test" | "bench")));
+                        target_sources.push((PathBuf::from(source), test_only));
+                    }
+                }
             }
         }
         for name in config
@@ -124,6 +137,7 @@ impl CoveragePlan {
             cargo_args: Vec::new(),
             roots: Vec::new(),
             exemptions: Vec::new(),
+            target_sources,
             project,
         };
         for name in &selected {

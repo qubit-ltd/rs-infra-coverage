@@ -55,6 +55,13 @@ rs-infra-coverage --project . clippy --coverage-cfg
 
 ## 覆盖率策略
 
+检查器从选定的 Cargo 目标解析 Rust 模块，排除只有启用 `cfg(test)`
+才会编译的模块，包括独立文件中的子模块和通过字面量 `#[path]`
+指定的模块。可参与生产构建的模块仍计入覆盖率。测试照常运行，测试对
+生产代码的执行也计入覆盖率。对于包含已插桩测试代码的混合文件，
+应使用详细的 LLVM JSON 报告。检查器根据 LLVM segment 统计生产代码
+的不同源码行，并从总数中排除测试函数及其区域。
+
 默认门禁要求 **lines >90%、functions >=95%、regions >85%**。
 lines 和 regions 等于阈值时不通过，自定义阈值也采用同样规则。branches
 可选，采用包含等号的下限。检查按所选文件的 covered/total 总数计算；必需
